@@ -1,0 +1,123 @@
+import os
+import fitz  # PyMuPDF
+import faiss
+import numpy as np
+import warnings
+import json
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from sentence_transformers import SentenceTransformer
+import openai  # <-
+from dotenv import load_dotenv  # <-
+
+load_dotenv()  # <-
+openai.api_key = os.getenv("OPENAI_API_KEY")  # <-
+
+# ----- CONFIGURACIÓN -----
+PDF_FOLDER = "pdfs"
+CACHE_FOLDER = "cache"
+CHUNKS_PATH = os.path.join(CACHE_FOLDER, "chunks.json")
+EMBEDDINGS_PATH = os.path.join(CACHE_FOLDER, "embeddings.npy")
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 100
+EMBEDDING_MODEL = "intfloat/multilingual-e5-base"  # Compatible sin torch
+MODEL_AI = 'gpt-4o'
+#MODEL_AI = 'gpt-3.5-turbo'
+
+# Prompt del sistema  # <-
+system_prompt = (  # <-
+    "Responde en español usando solo el siguiente contexto. "  # <-
+    "Si no está la información, di que no se encuentra en los documentos "  # <-
+    "y luego complementa la información de internet."  # <-
+)  # <-
+
+
+# ----- FUNCIÓN: extraer texto de PDFs y asociar por archivo -----
+def extract_chunks_from_pdfs(folder_path):
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ".", " ", ""]
+    )
+    all_chunks = []
+    for filename in os.listdir(folder_path):
+        if filename.endswith(".pdf"):
+            path = os.path.join(folder_path, filename)
+            with fitz.open(path) as doc:
+                full_text = "".join([page.get_text() for page in doc])
+                chunks = splitter.split_text(full_text)
+                for chunk in chunks:
+                    all_chunks.append({"text": chunk, "source": filename})
+    return all_chunks
+
+
+# ----- FUNCIÓN: generar embeddings -----
+def get_embeddings(chunk_objects, model):
+    texts = [f"passage: {c['text']}" for c in chunk_objects]
+    return model.encode(texts, normalize_embeddings=True)
+
+
+# ----- FUNCIÓN: generar respuesta con GPT -----  # <-
+def generar_respuesta_con_openai(contexto, pregunta):  # <-
+    joined_context = "\n\n".join([f"{i+1}. {chunk['text']}" for i, chunk in enumerate(contexto)])  # <-
+    try:  # <-
+        response = openai.ChatCompletion.create(  # <-
+            model=MODEL_AI,  # <-
+            temperature=0.2,  # <-
+            messages=[  # <-
+                {"role": "system", "content": system_prompt},  # <-
+                {"role": "user", "content": f"Contexto:\n{joined_context}\n\nPregunta: {pregunta}"}  # <-
+            ]  # <-
+        )  # <-
+        return response.choices[0].message.content.strip()  # <-
+    except Exception as e:  # <-
+        return f"⚠️ Error al consultar OpenAI: {str(e)}"  # <-
+
+
+# ----- FUNCIÓN: búsqueda en FAISS -----
+def search_faiss(chunk_objects, embeddings, query, model, top_k=5):
+    index = faiss.IndexFlatIP(len(embeddings[0]))
+    index.add(np.array(embeddings))
+
+    query_emb = model.encode([f"query: {query}"], normalize_embeddings=True)
+    scores, ids = index.search(np.array(query_emb), top_k)
+
+    print(f"\n🔍 Top {top_k} resultados para la pregunta: {query}\n")
+    contexto = []  # <-
+    for i, idx in enumerate(ids[0]):
+        chunk = chunk_objects[idx]
+        print(f"🔹 Chunk {i+1} (score: {scores[0][i]:.4f}) [archivo: {chunk['source']}]:\n{chunk['text'][:500]}\n---\n")
+        contexto.append(chunk)  # <-
+
+    respuesta = generar_respuesta_con_openai(contexto, query)  # <-
+    print(f"\n🤖 Respuesta de la IA:\n{respuesta}\n")  # <-
+
+
+# ----- EJECUCIÓN -----
+if __name__ == "__main__":
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    os.makedirs(CACHE_FOLDER, exist_ok=True)
+
+    model = SentenceTransformer(EMBEDDING_MODEL)
+
+    # Cargar o generar chunks y embeddings
+    if os.path.exists(CHUNKS_PATH) and os.path.exists(EMBEDDINGS_PATH):
+        print("📦 Cargando chunks y embeddings desde cache...")
+        with open(CHUNKS_PATH, "r") as f:
+            chunk_objects = json.load(f)
+        embeddings = np.load(EMBEDDINGS_PATH)
+    else:
+        print("📄 Extrayendo y dividiendo chunks por PDF...")
+        chunk_objects = extract_chunks_from_pdfs(PDF_FOLDER)
+
+        print(f"🧠 Generando embeddings con {EMBEDDING_MODEL}...")
+        embeddings = get_embeddings(chunk_objects, model)
+
+        with open(CHUNKS_PATH, "w") as f:
+            json.dump(chunk_objects, f)
+        np.save(EMBEDDINGS_PATH, embeddings)
+
+    while True:
+        pregunta = input("\n❓ ¿Qué quieres preguntar? (o escribe 'salir')\n> ")
+        if pregunta.lower() == "salir":
+            break
+        search_faiss(chunk_objects, embeddings, pregunta, model, top_k=5)
